@@ -15,6 +15,7 @@ from mospi_validator.models import BatchValidationReport, PLFSRecord
 from mospi_validator.reporter import (
     print_batch_summary,
     write_excel_report,
+    write_html_report,
     write_json_report,
 )
 from mospi_validator.sql_source import parse_sql_dump, sql_rows_to_plfs_records
@@ -117,6 +118,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     if args.excel_out:
         out_x = write_excel_report(batch, args.excel_out)
         console.print(f"[green]Saved Excel audit report:[/green] {out_x}")
+    if args.html_out:
+        out_h = write_html_report(batch, args.html_out)
+        console.print(f"[green]Saved HTML dashboard:[/green] {out_h}")
 
     return 0 if (batch.total_mismatches == 0 and batch.total_missing == 0) else 2
 
@@ -163,6 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
     val.add_argument("--sql-table", default=None, help="Table name inside --sql-dump (auto-selects largest table if omitted).")
     val.add_argument("--json-out", default=None, help="Output JSON audit report path.")
     val.add_argument("--excel-out", default=None, help="Output Excel audit report path.")
+    val.add_argument("--html-out", default=None, help="Output interactive HTML dashboard path.")
     val.set_defaults(func=_cmd_validate)
 
     mcp_cmd = sub.add_parser("inspect-mcp", help="Inspect PLFS indicators and metadata via MoSPI MCP.")

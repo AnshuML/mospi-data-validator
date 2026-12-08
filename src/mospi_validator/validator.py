@@ -161,11 +161,38 @@ def detect_state_swaps(
     return suspects
 
 
+def _make_issue(
+    issue_type: IssueType,
+    sheet_name: str,
+    ex_rec: PLFSRecord,
+    target_value: float | None = None,
+    diff: float | None = None,
+    message: str = "",
+) -> ValidationIssue:
+    return ValidationIssue(
+        issue_type=issue_type,
+        sheet_name=sheet_name,
+        source_ref=ex_rec.source_ref,
+        year=ex_rec.year,
+        month=ex_rec.month,
+        quarter=ex_rec.quarter,
+        state=ex_rec.state,
+        sector=ex_rec.sector,
+        age_group=ex_rec.age_group,
+        gender=ex_rec.gender,
+        excel_value=ex_rec.value,
+        target_value=target_value,
+        diff=diff,
+        message=message,
+    )
+
+
 def validate_sheet(
     sheet: ParsedSheet,
     target_records: list[PLFSRecord],
     target_source: str,
     tolerance: float = 0.1,
+    sample_limit: int = 15,
 ) -> SheetValidationReport:
     """Validate one parsed Excel sheet against target records (MCP, REST API, or SQL)."""
     full_index, core_index = _build_target_index(target_records)
@@ -180,28 +207,26 @@ def validate_sheet(
     )
 
     mismatched_states: set[str] = set()
+    states_seen: dict[str, None] = {}
+    years_seen: dict[str, None] = {}
 
     for ex_rec in sheet.records:
         if ex_rec.value is None:
             continue
         report.total_cells_checked += 1
+        if ex_rec.state:
+            states_seen[ex_rec.state] = None
+        if ex_rec.year:
+            years_seen[ex_rec.year] = None
 
         tgt_rec = _lookup_target(ex_rec, full_index, core_index)
         if tgt_rec is None or tgt_rec.value is None:
             report.missing_in_target += 1
             report.issues.append(
-                ValidationIssue(
-                    issue_type=IssueType.MISSING_IN_TARGET,
-                    sheet_name=sheet.sheet_name,
-                    source_ref=ex_rec.source_ref,
-                    year=ex_rec.year,
-                    month=ex_rec.month,
-                    quarter=ex_rec.quarter,
-                    state=ex_rec.state,
-                    sector=ex_rec.sector,
-                    age_group=ex_rec.age_group,
-                    gender=ex_rec.gender,
-                    excel_value=ex_rec.value,
+                _make_issue(
+                    IssueType.MISSING_IN_TARGET,
+                    sheet.sheet_name,
+                    ex_rec,
                     message="No matching record found in target dataset.",
                 )
             )
@@ -210,24 +235,38 @@ def validate_sheet(
         diff = abs(ex_rec.value - tgt_rec.value)
         if diff <= 1e-6:
             report.exact_matches += 1
+            if len(report.sample_matches) < sample_limit:
+                report.sample_matches.append(
+                    _make_issue(
+                        IssueType.MATCH,
+                        sheet.sheet_name,
+                        ex_rec,
+                        target_value=tgt_rec.value,
+                        diff=0.0,
+                        message="Exact match",
+                    )
+                )
         elif diff <= tolerance + 1e-9:
             report.within_tolerance += 1
+            if len(report.sample_matches) < sample_limit:
+                report.sample_matches.append(
+                    _make_issue(
+                        IssueType.MATCH,
+                        sheet.sheet_name,
+                        ex_rec,
+                        target_value=tgt_rec.value,
+                        diff=round(diff, 4),
+                        message=f"Matched within tolerance (±{tolerance})",
+                    )
+                )
         else:
             report.mismatches += 1
             mismatched_states.add(norm_state(ex_rec.state))
             report.issues.append(
-                ValidationIssue(
-                    issue_type=IssueType.MISMATCH,
-                    sheet_name=sheet.sheet_name,
-                    source_ref=ex_rec.source_ref,
-                    year=ex_rec.year,
-                    month=ex_rec.month,
-                    quarter=ex_rec.quarter,
-                    state=ex_rec.state,
-                    sector=ex_rec.sector,
-                    age_group=ex_rec.age_group,
-                    gender=ex_rec.gender,
-                    excel_value=ex_rec.value,
+                _make_issue(
+                    IssueType.MISMATCH,
+                    sheet.sheet_name,
+                    ex_rec,
                     target_value=tgt_rec.value,
                     diff=round(diff, 4),
                     message=(
@@ -236,6 +275,9 @@ def validate_sheet(
                     ),
                 )
             )
+
+    report.states_checked = list(states_seen.keys())
+    report.years_checked = list(years_seen.keys())
 
     if mismatched_states:
         report.swap_suspects = detect_state_swaps(

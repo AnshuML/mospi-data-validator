@@ -1,5 +1,8 @@
+from pathlib import Path
+
 from mospi_validator.excel_parser import ParsedSheet
-from mospi_validator.models import IssueType, PLFSRecord
+from mospi_validator.models import BatchValidationReport, IssueType, PLFSRecord
+from mospi_validator.reporter import write_excel_report, write_html_report
 from mospi_validator.validator import validate_sheet
 
 
@@ -60,3 +63,25 @@ def test_validator_tolerance_and_state_swap_detection() -> None:
     swaps = {(s.excel_state, s.suspected_target_state): s.confidence for s in report.swap_suspects}
     assert swaps[("Assam", "Bihar")] == 1.0
     assert swaps[("Bihar", "Assam")] == 1.0
+
+
+def test_html_and_excel_report_generation(tmp_path: Path) -> None:
+    sheet = ParsedSheet(
+        file_path="sample.xlsx",
+        sheet_name="Sheet1",
+        statement_title="Statement 2: WPR",
+        indicator_code=2,
+        frequency_code=3,
+        records=[_rec("All India", "15-29 years", "male", 55.3, "Sheet1!D3")],
+    )
+    report = validate_sheet(
+        sheet,
+        [_rec("All India", "15-29 years", "male", 55.3)],
+        target_source="MoSPI MCP",
+        tolerance=0.1,
+    )
+    batch = BatchValidationReport(tolerance=0.1, target_source="MoSPI MCP", sheets=[report])
+    html_file = write_html_report(batch, tmp_path / "audit.html")
+    xlsx_file = write_excel_report(batch, tmp_path / "audit.xlsx")
+    assert html_file.exists() and "ALL CHECKS PASSED" in html_file.read_text(encoding="utf-8")
+    assert xlsx_file.exists() and xlsx_file.stat().st_size > 0

@@ -18,7 +18,7 @@ uv sync --extra dev --python 3.13
 ### 1. Validate Excel files against MoSPI MCP (single file or batch folder of 100+ files)
 
 ```powershell
-uv run mospi-validate validate .\data\ --tolerance 0.1 --excel-out .\reports\audit.xlsx --json-out .\reports\audit.json
+uv run mospi-validate validate .\data\ --tolerance 0.1 --excel-out .\reports\audit.xlsx --json-out .\reports\audit.json --html-out .\reports\audit.html
 ```
 
 ### 2. Validate Excel files against a PLFS PostgreSQL `.sql` dump

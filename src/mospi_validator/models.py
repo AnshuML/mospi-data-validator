@@ -30,6 +30,7 @@ def norm_state(value: str | None) -> str:
 
 
 class IssueType(str, Enum):
+    MATCH = "MATCH"
     MISMATCH = "MISMATCH"
     MISSING_IN_TARGET = "MISSING_IN_TARGET"
     PARSE_ERROR = "PARSE_ERROR"
@@ -117,6 +118,9 @@ class SheetValidationReport(BaseModel):
     within_tolerance: int = 0
     mismatches: int = 0
     missing_in_target: int = 0
+    states_checked: list[str] = Field(default_factory=list)
+    years_checked: list[str] = Field(default_factory=list)
+    sample_matches: list[ValidationIssue] = Field(default_factory=list)
     issues: list[ValidationIssue] = Field(default_factory=list)
     swap_suspects: list[StateSwapSuspect] = Field(default_factory=list)
 
@@ -127,6 +131,12 @@ class SheetValidationReport(BaseModel):
             and self.mismatches == 0
             and self.missing_in_target == 0
         )
+
+    @property
+    def match_rate(self) -> float:
+        if self.total_cells_checked == 0:
+            return 0.0
+        return ((self.exact_matches + self.within_tolerance) / self.total_cells_checked) * 100.0
 
 
 class BatchValidationReport(BaseModel):
