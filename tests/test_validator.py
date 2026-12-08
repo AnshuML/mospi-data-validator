@@ -60,9 +60,70 @@ def test_validator_tolerance_and_state_swap_detection() -> None:
     assert not report.passed
     assert all(i.issue_type == IssueType.MISMATCH for i in report.issues)
 
-    swaps = {(s.excel_state, s.suspected_target_state): s.confidence for s in report.swap_suspects}
-    assert swaps[("Assam", "Bihar")] == 1.0
-    assert swaps[("Bihar", "Assam")] == 1.0
+    swaps = {
+        (s.dimension, s.excel_label, s.suspected_target_label): s.confidence
+        for s in report.swap_suspects
+    }
+    assert swaps[("state", "Assam", "Bihar")] == 1.0
+    assert swaps[("state", "Bihar", "Assam")] == 1.0
+
+
+def test_duplicate_extra_suppressed_and_three_way_checks() -> None:
+    ex_records = [
+        _rec("Bihar", "15-29 years", "male", 41.0, "Sheet1!D3"),
+        _rec("Bihar", "15 years and above", "male", 61.0, "Sheet1!D4"),
+        PLFSRecord(
+            indicator="WPR",
+            frequency="Annually",
+            year="2023-24",
+            state="Bihar",
+            sector="rural",
+            age_group="All ages",
+            gender="male",
+            value=None,
+            is_suppressed=True,
+            raw_value="-",
+            source_ref="Sheet1!D5",
+        ),
+    ]
+    sql_records = [
+        _rec("Bihar", "15-29 years", "male", 99.9),  # SQL mismatch vs Excel & MCP
+        _rec("Bihar", "15 years and above", "male", 61.0),
+        _rec("Bihar", "15 years and above", "male", 61.0),  # Duplicate row in SQL
+        _rec("Bihar", "All ages", "male", 12.3),  # Should be suppressed
+        _rec("Bihar", "All ages", "female", 22.0),  # Extra row in SQL within Bihar/2023-24 scope
+    ]
+    mcp_records = [
+        _rec("Bihar", "15-29 years", "male", 41.0),
+        _rec("Bihar", "15 years and above", "male", 61.0),
+    ]
+
+    sheet = ParsedSheet(
+        file_path="bihar.xlsx",
+        sheet_name="Sheet1",
+        statement_title="Statement WPR",
+        indicator_code=2,
+        frequency_code=1,
+        records=ex_records,
+    )
+    report = validate_sheet(
+        sheet,
+        sql_records,
+        target_source="3-Way (SQL + MCP)",
+        tolerance=0.1,
+        mcp_records=mcp_records,
+    )
+    assert report.mismatches == 1
+    assert report.duplicates_in_target == 1
+    assert report.suppressed_mismatches == 1
+    assert report.extra_in_target == 1
+    assert not report.passed
+
+    types = {i.issue_type for i in report.issues}
+    assert IssueType.THREE_WAY_SQL_MISMATCH in types
+    assert IssueType.DUPLICATE_IN_TARGET in types
+    assert IssueType.SUPPRESSED_MISMATCH in types
+    assert IssueType.EXTRA_IN_TARGET in types
 
 
 def test_html_and_excel_report_generation(tmp_path: Path) -> None:

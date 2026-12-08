@@ -33,6 +33,10 @@ class IssueType(str, Enum):
     MATCH = "MATCH"
     MISMATCH = "MISMATCH"
     MISSING_IN_TARGET = "MISSING_IN_TARGET"
+    EXTRA_IN_TARGET = "EXTRA_IN_TARGET"
+    DUPLICATE_IN_TARGET = "DUPLICATE_IN_TARGET"
+    SUPPRESSED_MISMATCH = "SUPPRESSED_MISMATCH"
+    THREE_WAY_SQL_MISMATCH = "THREE_WAY_SQL_MISMATCH"
     PARSE_ERROR = "PARSE_ERROR"
 
 
@@ -53,6 +57,7 @@ class PLFSRecord(BaseModel):
     social_group: str = ""
     education: str = ""
     value: Optional[float] = None
+    is_suppressed: bool = False
     raw_value: str = ""
     source_ref: str = ""
 
@@ -74,13 +79,14 @@ class PLFSRecord(BaseModel):
         )
 
 
-class StateSwapSuspect(BaseModel):
-    """Detected likely state-code shuffle between Excel state and target state."""
+class DimensionSwapSuspect(BaseModel):
+    """Detected likely code shuffle (state, sector, gender, or age_group)."""
 
-    excel_state: str
-    suspected_target_state: str
+    dimension: str = "state"
+    excel_label: str
+    suspected_target_label: str
     compared_points: int
-    matched_in_suspected_state: int
+    matched_in_suspected: int
     confidence: float
 
 
@@ -99,6 +105,7 @@ class ValidationIssue(BaseModel):
     gender: str = ""
     excel_value: Optional[float] = None
     target_value: Optional[float] = None
+    mcp_value: Optional[float] = None
     diff: Optional[float] = None
     message: str = ""
 
@@ -118,11 +125,14 @@ class SheetValidationReport(BaseModel):
     within_tolerance: int = 0
     mismatches: int = 0
     missing_in_target: int = 0
+    extra_in_target: int = 0
+    duplicates_in_target: int = 0
+    suppressed_mismatches: int = 0
     states_checked: list[str] = Field(default_factory=list)
     years_checked: list[str] = Field(default_factory=list)
     sample_matches: list[ValidationIssue] = Field(default_factory=list)
     issues: list[ValidationIssue] = Field(default_factory=list)
-    swap_suspects: list[StateSwapSuspect] = Field(default_factory=list)
+    swap_suspects: list[DimensionSwapSuspect] = Field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -130,6 +140,9 @@ class SheetValidationReport(BaseModel):
             self.total_cells_checked > 0
             and self.mismatches == 0
             and self.missing_in_target == 0
+            and self.extra_in_target == 0
+            and self.duplicates_in_target == 0
+            and self.suppressed_mismatches == 0
         )
 
     @property
@@ -161,3 +174,11 @@ class BatchValidationReport(BaseModel):
     @property
     def total_missing(self) -> int:
         return sum(s.missing_in_target for s in self.sheets)
+
+    @property
+    def total_extra(self) -> int:
+        return sum(s.extra_in_target for s in self.sheets)
+
+    @property
+    def total_duplicates(self) -> int:
+        return sum(s.duplicates_in_target for s in self.sheets)

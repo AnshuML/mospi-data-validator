@@ -21,11 +21,11 @@ uv sync --extra dev --python 3.13
 uv run mospi-validate validate .\data\ --tolerance 0.1 --excel-out .\reports\audit.xlsx --json-out .\reports\audit.json --html-out .\reports\audit.html
 ```
 
-### 2. Validate Excel files against a PLFS PostgreSQL `.sql` dump
+### 2. Validate Excel files against a PLFS PostgreSQL `.sql` dump (or 3-way with MoSPI MCP)
 
 ```powershell
 uv run mospi-validate inspect-sql .\data\plfs_dump.sql
-uv run mospi-validate validate .\data\ --sql-dump .\data\plfs_dump.sql --tolerance 0.1 --excel-out .\reports\sql_audit.xlsx
+uv run mospi-validate validate .\data\ --sql-dump .\data\plfs_dump.sql --three-way --tolerance 0.1 --excel-out .\reports\sql_audit.xlsx --html-out .\reports\sql_audit.html
 ```
 
 ### 3. Inspect PLFS Indicators & Metadata via MoSPI MCP

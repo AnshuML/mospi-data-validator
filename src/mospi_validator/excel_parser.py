@@ -1,4 +1,4 @@
-"""Excel parser for MoSPI PLFS statistical statements."""
+"""Excel parser for MoSPI PLFS statistical statements (single and nested headers)."""
 
 from __future__ import annotations
 
@@ -45,23 +45,74 @@ INDICATOR_PATTERNS: list[tuple[re.Pattern[str], int, str]] = [
     (re.compile(r"\b(lfpr|labour\s*force\s*participation)\b", re.I), 1, "LFPR"),
     (re.compile(r"\b(wpr|worker\s*population\s*ratio)\b", re.I), 2, "WPR"),
     (re.compile(r"\b(unemployment\s*rate|\bur\b)\b", re.I), 3, "UR"),
+    (re.compile(r"percentage\s*distribution\s*of\s*workers", re.I), 4, "Worker Distribution"),
+    (re.compile(r"employment\s*conditions?\s*of\s*regular\s*wage", re.I), 5, "Employment Conditions"),
+    (re.compile(r"(regular\s*wage/salaried|preceding\s*calendar\s*month).*earnings?", re.I), 6, "Salaried Wage Earnings"),
+    (re.compile(r"casual\s*labour.*earnings?", re.I), 7, "Casual Wage Earnings"),
+    (re.compile(r"(gross\s*earnings?|self[-\s]?employment).*earnings?", re.I), 8, "Self-Employment Earnings"),
 ]
+
+SUPPRESSED_MARKERS = {"-", "--", "---", "na", "n/a", "*", "**", "nil"}
 
 HEADER_KEYWORDS = {
     "month",
     "year",
+    "plfs year",
+    "survey year",
+    "period",
+    "time period",
     "quarter",
     "state",
     "state/ut",
+    "state / ut",
     "states/uts",
+    "state/uts",
+    "name of state/ut",
+    "state name",
     "sector",
     "age group",
+    "age_group",
     "age",
     "male",
+    "males",
     "female",
+    "females",
     "person",
     "persons",
+    "total",
     "gender",
+    "sex",
+    "weekly status",
+    "approach",
+    "religion",
+    "social group",
+    "education",
+    "general education",
+    "rural",
+    "urban",
+    "rural + urban",
+    "cws",
+    "ps+ss",
+}
+
+VALUE_PIVOT_TOKENS: dict[str, tuple[str, str]] = {
+    "male": ("gender", "male"),
+    "males": ("gender", "male"),
+    "female": ("gender", "female"),
+    "females": ("gender", "female"),
+    "person": ("gender", "person"),
+    "persons": ("gender", "person"),
+    "total": ("gender", "person"),
+    "rural": ("sector", "rural"),
+    "urban": ("sector", "urban"),
+    "rural + urban": ("sector", "rural + urban"),
+    "cws": ("weekly_status", "CWS"),
+    "ps+ss": ("weekly_status", "PS+SS"),
+    "ps + ss": ("weekly_status", "PS+SS"),
+    "15-29 years": ("age_group", "15-29 years"),
+    "15 years and above": ("age_group", "15 years and above"),
+    "15-59 years": ("age_group", "15-59 years"),
+    "all ages": ("age_group", "All ages"),
 }
 
 
@@ -82,6 +133,14 @@ def infer_indicator_from_title(title: str) -> tuple[Optional[int], str]:
     return None, ""
 
 
+def infer_weekly_status_from_title(title: str) -> str:
+    if re.search(r"\b(cws|current\s*weekly\s*status)\b", title, re.I):
+        return "CWS"
+    if re.search(r"(ps\s*\+\s*ss|usual\s*(principal\s*and\s*subsidiary\s*)?status)", title, re.I):
+        return "PS+SS"
+    return ""
+
+
 def parse_month_year(raw: Any) -> tuple[str, str]:
     """Convert Excel date/string like `Apr-25` or `date(2025,4,1)` -> (`2025`, `April`)."""
     if isinstance(raw, (dt.datetime, dt.date)):
@@ -99,18 +158,21 @@ def parse_month_year(raw: Any) -> tuple[str, str]:
     return "", text
 
 
-def _parse_numeric(raw: Any) -> Optional[float]:
+def _parse_numeric_or_suppressed(raw: Any) -> tuple[Optional[float], bool]:
+    """Return `(numeric_value, is_suppressed)` for an Excel cell."""
     if raw is None:
-        return None
+        return None, False
     if isinstance(raw, (int, float)):
-        return float(raw)
+        return float(raw), False
     text = str(raw).strip()
-    if not text or text in {"-", "--", "NA", "N/A", "*"}:
-        return None
+    if not text:
+        return None, False
+    if text.lower() in SUPPRESSED_MARKERS:
+        return None, True
     try:
-        return float(text.replace(",", ""))
+        return float(text.replace(",", "")), False
     except ValueError:
-        return None
+        return None, False
 
 
 def _build_merged_lookup(ws: Worksheet) -> dict[tuple[int, int], Any]:
@@ -131,7 +193,7 @@ def _cell_val(ws: Worksheet, merged: dict[tuple[int, int], Any], row: int, col: 
 
 
 def _find_header_row(
-    ws: Worksheet, merged: dict[tuple[int, int], Any], scan_rows: int = 20
+    ws: Worksheet, merged: dict[tuple[int, int], Any], scan_rows: int = 25
 ) -> Optional[int]:
     best_row: Optional[int] = None
     best_score = 0
@@ -154,35 +216,48 @@ def _canonical_col_role(header: str) -> str:
     h = norm_text(header)
     if h in {"month"}:
         return "month"
-    if h in {"year", "plfs year", "period"}:
+    if h in {"year", "plfs year", "survey year", "period", "time period"}:
         return "year"
     if h in {"quarter"}:
         return "quarter"
-    if h in {"state", "state/ut", "states/uts", "state name", "state / ut"}:
+    if h in {"state", "state/ut", "states/uts", "state/uts", "state name", "state / ut", "name of state/ut"}:
         return "state"
     if h in {"sector"}:
         return "sector"
     if h in {"age group", "age_group", "age"}:
         return "age_group"
-    if h in {"weekly status", "weekly_status", "status"}:
+    if h in {"weekly status", "weekly_status", "status", "approach"}:
         return "weekly_status"
     if h in {"religion"}:
         return "religion"
     if h in {"social group", "social_group"}:
         return "social_group"
-    if h in {"education", "general education"}:
+    if h in {"education", "general education", "education level"}:
         return "education"
     if h in {"gender", "sex"}:
         return "gender"
     if h in {"value", "estimate", "ratio", "rate"}:
         return "value"
-    if h in {"male", "males"}:
-        return "gender_male"
-    if h in {"female", "females"}:
-        return "gender_female"
-    if h in {"person", "persons", "total"}:
-        return "gender_person"
     return ""
+
+
+def _row_has_pivot_headers(
+    ws: Worksheet, merged: dict[tuple[int, int], Any], row_idx: int
+) -> bool:
+    if row_idx > (ws.max_row or 0):
+        return False
+    hits = 0
+    for c in range(1, (ws.max_column or 0) + 1):
+        raw = _cell_val(ws, merged, row_idx, c)
+        if isinstance(raw, (int, float, dt.datetime, dt.date)):
+            return False
+        num_val, _ = _parse_numeric_or_suppressed(raw)
+        if num_val is not None:
+            return False
+        val = norm_text(raw)
+        if val in VALUE_PIVOT_TOKENS:
+            hits += 1
+    return hits >= 2
 
 
 def parse_worksheet(
@@ -203,6 +278,10 @@ def parse_worksheet(
             records=[],
         )
 
+    has_sub_header = _row_has_pivot_headers(ws, merged, header_row + 1)
+    data_start_row = header_row + 2 if has_sub_header else header_row + 1
+    header_rows = [header_row, header_row + 1] if has_sub_header else [header_row]
+
     title_parts: list[str] = []
     for r in range(1, header_row):
         row_texts = [
@@ -215,10 +294,28 @@ def parse_worksheet(
     statement_title = " | ".join(title_parts)
 
     col_roles: dict[int, str] = {}
+    pivot_cols: dict[int, dict[str, str]] = {}
+
     for c in range(1, (ws.max_column or 0) + 1):
-        role = _canonical_col_role(str(_cell_val(ws, merged, header_row, c) or ""))
-        if role:
-            col_roles[c] = role
+        col_pivot: dict[str, str] = {}
+        assigned_role = ""
+        for hr in header_rows:
+            raw_hdr = str(_cell_val(ws, merged, hr, c) or "").strip()
+            if not raw_hdr:
+                continue
+            norm_hdr = norm_text(raw_hdr)
+            if norm_hdr in VALUE_PIVOT_TOKENS:
+                dim_key, dim_val = VALUE_PIVOT_TOKENS[norm_hdr]
+                col_pivot[dim_key] = dim_val
+            else:
+                role = _canonical_col_role(raw_hdr)
+                if role:
+                    assigned_role = role
+
+        if col_pivot:
+            pivot_cols[c] = col_pivot
+        elif assigned_role:
+            col_roles[c] = assigned_role
 
     roles_present = set(col_roles.values())
     if frequency_override is not None:
@@ -233,23 +330,18 @@ def parse_worksheet(
 
     inferred_ind, ind_label = infer_indicator_from_title(statement_title)
     ind_code = indicator_override if indicator_override is not None else inferred_ind
-
-    gender_cols = {
-        c: role.replace("gender_", "")
-        for c, role in col_roles.items()
-        if role.startswith("gender_")
-    }
+    title_weekly_status = infer_weekly_status_from_title(statement_title) if freq_code == 1 else ""
 
     records: list[PLFSRecord] = []
     last_dims: dict[str, str] = {}
     max_r = ws.max_row or 0
+    active_cols = set(col_roles) | set(pivot_cols)
 
-    for r in range(header_row + 1, max_r + 1):
-        raw_row = {c: _cell_val(ws, merged, r, c) for c in col_roles}
+    for r in range(data_start_row, max_r + 1):
+        raw_row = {c: _cell_val(ws, merged, r, c) for c in active_cols}
         if all(v is None or str(v).strip() == "" for v in raw_row.values()):
             continue
 
-        # Stop at footnotes if a row has only text in column 1 and no numeric values.
         first_val = str(raw_row.get(1) or "").strip().lower()
         if first_val.startswith(("note", "source:", "*")):
             continue
@@ -259,7 +351,7 @@ def parse_worksheet(
         month_val = ""
 
         for c, role in col_roles.items():
-            if role.startswith("gender_") or role == "value":
+            if role == "value":
                 continue
             cell = raw_row.get(c)
             if role == "month" and cell is not None and str(cell).strip() != "":
@@ -274,7 +366,6 @@ def parse_worksheet(
                 dims[role] = str(cell).strip()
                 last_dims[role] = dims[role]
             elif role in last_dims and role in {"state", "year", "month", "quarter", "sector"}:
-                # Forward-fill hierarchical dimension columns common in MoSPI sheets.
                 if role == "month":
                     month_val = last_dims["month"]
                 else:
@@ -283,21 +374,25 @@ def parse_worksheet(
         if not year_val:
             year_val = dims.get("year") or last_dims.get("year", "")
 
-        state_val = dims.get("state") or "All India"
-        sector_val = dims.get("sector", "")
-        age_val = dims.get("age_group", "")
-        quarter_val = dims.get("quarter", "")
-        weekly_status = dims.get("weekly_status", "")
-        religion = dims.get("religion", "")
-        social_group = dims.get("social_group", "")
-        education = dims.get("education", "")
+        base_dims = {
+            "state": dims.get("state") or "All India",
+            "sector": dims.get("sector", ""),
+            "age_group": dims.get("age_group", ""),
+            "quarter": dims.get("quarter", ""),
+            "weekly_status": dims.get("weekly_status") or title_weekly_status,
+            "religion": dims.get("religion", ""),
+            "social_group": dims.get("social_group", ""),
+            "education": dims.get("education", ""),
+            "gender": dims.get("gender", ""),
+        }
 
-        if gender_cols:
-            for col_idx, gender_name in gender_cols.items():
-                raw_num = raw_row.get(col_idx)
-                num_val = _parse_numeric(raw_num)
-                if num_val is None:
+        if pivot_cols:
+            for col_idx, col_overrides in pivot_cols.items():
+                raw_cell = raw_row.get(col_idx)
+                num_val, is_suppressed = _parse_numeric_or_suppressed(raw_cell)
+                if num_val is None and not is_suppressed:
                     continue
+                merged_dims = {**base_dims, **col_overrides}
                 ref = f"{ws.title}!{get_column_letter(col_idx)}{r}"
                 records.append(
                     PLFSRecord(
@@ -305,17 +400,18 @@ def parse_worksheet(
                         frequency=freq_name,
                         year=year_val,
                         month=month_val,
-                        quarter=quarter_val,
-                        state=state_val,
-                        sector=sector_val,
-                        age_group=age_val,
-                        gender=gender_name,
-                        weekly_status=weekly_status,
-                        religion=religion,
-                        social_group=social_group,
-                        education=education,
+                        quarter=merged_dims["quarter"],
+                        state=merged_dims["state"],
+                        sector=merged_dims["sector"],
+                        age_group=merged_dims["age_group"],
+                        gender=merged_dims["gender"],
+                        weekly_status=merged_dims["weekly_status"],
+                        religion=merged_dims["religion"],
+                        social_group=merged_dims["social_group"],
+                        education=merged_dims["education"],
                         value=num_val,
-                        raw_value=str(raw_num),
+                        is_suppressed=is_suppressed,
+                        raw_value=str(raw_cell),
                         source_ref=ref,
                     )
                 )
@@ -323,9 +419,9 @@ def parse_worksheet(
             val_cols = [c for c, role in col_roles.items() if role == "value"]
             if val_cols:
                 col_idx = val_cols[0]
-                raw_num = raw_row.get(col_idx)
-                num_val = _parse_numeric(raw_num)
-                if num_val is not None:
+                raw_cell = raw_row.get(col_idx)
+                num_val, is_suppressed = _parse_numeric_or_suppressed(raw_cell)
+                if num_val is not None or is_suppressed:
                     ref = f"{ws.title}!{get_column_letter(col_idx)}{r}"
                     records.append(
                         PLFSRecord(
@@ -333,17 +429,18 @@ def parse_worksheet(
                             frequency=freq_name,
                             year=year_val,
                             month=month_val,
-                            quarter=quarter_val,
-                            state=state_val,
-                            sector=sector_val,
-                            age_group=age_val,
-                            gender=dims.get("gender", ""),
-                            weekly_status=weekly_status,
-                            religion=religion,
-                            social_group=social_group,
-                            education=education,
+                            quarter=base_dims["quarter"],
+                            state=base_dims["state"],
+                            sector=base_dims["sector"],
+                            age_group=base_dims["age_group"],
+                            gender=base_dims["gender"],
+                            weekly_status=base_dims["weekly_status"],
+                            religion=base_dims["religion"],
+                            social_group=base_dims["social_group"],
+                            education=base_dims["education"],
                             value=num_val,
-                            raw_value=str(raw_num),
+                            is_suppressed=is_suppressed,
+                            raw_value=str(raw_cell),
                             source_ref=ref,
                         )
                     )

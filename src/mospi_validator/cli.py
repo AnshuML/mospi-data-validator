@@ -28,12 +28,7 @@ def _collect_excel_files(target: Path) -> list[Path]:
     if target.is_file():
         return [target]
     if target.is_dir():
-        files = sorted(
-            p
-            for p in target.rglob("*.xlsx")
-            if not p.name.startswith("~$")
-        )
-        return files
+        return sorted(p for p in target.rglob("*.xlsx") if not p.name.startswith("~$"))
     raise FileNotFoundError(f"Path not found: {target}")
 
 
@@ -49,7 +44,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     if args.sql_dump:
         tables = parse_sql_dump(args.sql_dump)
         if not tables:
-            console.print(f"[red]No INSERT/COPY rows parsed from {args.sql_dump}[/red]")
+            console.print(f"[red]No INSERT/COPY rows parsed from {escape(str(args.sql_dump))}[/red]")
             return 1
         table_name = args.sql_table or max(tables, key=lambda k: len(tables[k]))
         if table_name not in tables:
@@ -61,7 +56,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             tables[table_name],
             source_name=f"{Path(args.sql_dump).name}:{table_name}",
         )
-        target_source_label = f"SQL:{table_name}"
+        target_source_label = (
+            f"3-Way (SQL:{table_name} + MoSPI MCP)" if args.three_way else f"SQL:{table_name}"
+        )
 
     batch = BatchValidationReport(
         tolerance=args.tolerance,
@@ -78,11 +75,11 @@ def _cmd_validate(args: argparse.Namespace) -> int:
                 frequency_override=args.frequency_code,
             )
             for sheet in sheets:
-                if sql_records_cache is not None:
-                    target_records = sql_records_cache
-                else:
-                    ind = sheet.indicator_code or args.indicator_code
-                    freq = sheet.frequency_code or args.frequency_code
+                ind = sheet.indicator_code or args.indicator_code
+                freq = sheet.frequency_code or args.frequency_code
+
+                mcp_records: Optional[list[PLFSRecord]] = None
+                if sql_records_cache is None or args.three_way:
                     if ind is None or freq is None:
                         console.print(
                             f"[red]Could not infer indicator/frequency for {file_path.name} [{sheet.sheet_name}]. "
@@ -91,8 +88,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
                         continue
                     cache_key = (ind, freq)
                     if cache_key not in api_cache:
+                        src_name = "MoSPI MCP" if args.use_mcp else "MoSPI REST API"
                         console.print(
-                            f"[cyan]Fetching PLFS data via {target_source_label} "
+                            f"[cyan]Fetching PLFS data via {src_name} "
                             f"(indicator={ind}, frequency={freq})...[/cyan]"
                         )
                         api_cache[cache_key] = client.fetch_plfs_records(
@@ -100,13 +98,16 @@ def _cmd_validate(args: argparse.Namespace) -> int:
                             frequency_code=freq,
                             use_mcp=args.use_mcp,
                         )
-                    target_records = api_cache[cache_key]
+                    mcp_records = api_cache[cache_key]
 
+                target_records = sql_records_cache if sql_records_cache is not None else (mcp_records or [])
                 sheet_report = validate_sheet(
                     sheet=sheet,
                     target_records=target_records,
                     target_source=target_source_label,
                     tolerance=args.tolerance,
+                    check_reverse=not args.no_reverse,
+                    mcp_records=mcp_records if (sql_records_cache is not None and args.three_way) else None,
                 )
                 batch.sheets.append(sheet_report)
 
@@ -122,7 +123,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         out_h = write_html_report(batch, args.html_out)
         console.print(f"[green]Saved HTML dashboard:[/green] {out_h}")
 
-    return 0 if (batch.total_mismatches == 0 and batch.total_missing == 0) else 2
+    return 0 if (batch.sheets and all(s.passed for s in batch.sheets)) else 2
 
 
 def _cmd_inspect_mcp(args: argparse.Namespace) -> int:
@@ -165,6 +166,8 @@ def build_parser() -> argparse.ArgumentParser:
     val.set_defaults(use_mcp=True)
     val.add_argument("--sql-dump", default=None, help="Validate Excel against a local PostgreSQL .sql dump file.")
     val.add_argument("--sql-table", default=None, help="Table name inside --sql-dump (auto-selects largest table if omitted).")
+    val.add_argument("--three-way", action="store_true", help="Cross-check Excel vs SQL dump vs MoSPI MCP simultaneously.")
+    val.add_argument("--no-reverse", action="store_true", help="Skip reverse completeness check for extra rows in target.")
     val.add_argument("--json-out", default=None, help="Output JSON audit report path.")
     val.add_argument("--excel-out", default=None, help="Output Excel audit report path.")
     val.add_argument("--html-out", default=None, help="Output interactive HTML dashboard path.")

@@ -64,9 +64,10 @@ def print_batch_summary(report: BatchValidationReport) -> None:
     total_cells = report.total_cells
     total_exact = sum(s.exact_matches for s in report.sheets)
     total_tol = sum(s.within_tolerance for s in report.sheets)
+    total_sup = sum(s.suppressed_mismatches for s in report.sheets)
     total_swaps = sum(len(s.swap_suspects) for s in report.sheets)
     match_pct = ((total_exact + total_tol) / total_cells * 100.0) if total_cells else 0.0
-    overall_ok = report.total_mismatches == 0 and report.total_missing == 0 and total_cells > 0
+    overall_ok = all(s.passed for s in report.sheets) and total_cells > 0
     badge = "[bold green]ALL CHECKS PASSED[/bold green]" if overall_ok else "[bold red]ISSUES DETECTED[/bold red]"
 
     kpi_text = (
@@ -76,11 +77,14 @@ def print_batch_summary(report: BatchValidationReport) -> None:
         f"Sheets: [bold]{len(report.sheets)}[/bold]   |   "
         f"Cells Checked: [bold]{total_cells}[/bold]   |   "
         f"Exact: [green]{total_exact}[/green]   |   "
-        f"Within Tol.: [yellow]{total_tol}[/yellow]   |   "
-        f"Mismatches: [red]{report.total_mismatches}[/red]   |   "
+        f"Tol.: [yellow]{total_tol}[/yellow]   |   "
+        f"Mismatch: [red]{report.total_mismatches}[/red]   |   "
         f"Missing: [red]{report.total_missing}[/red]   |   "
+        f"Extra: [red]{report.total_extra}[/red]   |   "
+        f"Dup.: [red]{report.total_duplicates}[/red]   |   "
+        f"Suppressed Err: [red]{total_sup}[/red]   |   "
         f"Match Rate: [bold]{match_pct:.2f}%[/bold]   |   "
-        f"State Swaps: [red]{total_swaps}[/red]"
+        f"Swaps: [red]{total_swaps}[/red]"
     )
     console.print(Panel(kpi_text, title="MoSPI PLFS Data Validation Agent", border_style="green" if overall_ok else "red"))
 
@@ -93,6 +97,8 @@ def print_batch_summary(report: BatchValidationReport) -> None:
     table.add_column("Tol.", justify="right", style="yellow", no_wrap=True)
     table.add_column("Mis.", justify="right", style="red", no_wrap=True)
     table.add_column("Miss.", justify="right", style="red", no_wrap=True)
+    table.add_column("Extra", justify="right", style="red", no_wrap=True)
+    table.add_column("Dup.", justify="right", style="red", no_wrap=True)
     table.add_column("Match%", justify="right", no_wrap=True)
     table.add_column("Status", style="bold", no_wrap=True)
 
@@ -106,30 +112,30 @@ def print_batch_summary(report: BatchValidationReport) -> None:
             str(s.total_cells_checked),
             str(s.exact_matches),
             str(s.within_tolerance),
-            str(s.mismatches),
+            str(s.mismatches + s.suppressed_mismatches),
             str(s.missing_in_target),
+            str(s.extra_in_target),
+            str(s.duplicates_in_target),
             f"{s.match_rate:.1f}%",
             status,
         )
 
     console.print(table)
 
-    # Show State-Swap Alerts prominently
     for s in report.sheets:
         for swap in s.swap_suspects:
             console.print(
                 Panel(
-                    f"[bold red]Possible State-Code Shuffle Detected[/bold red]\n"
+                    f"[bold red]Possible {swap.dimension.upper()} Code Shuffle Detected[/bold red]\n"
                     f"File: [cyan]{Path(s.file_path).name}[/cyan] [{s.sheet_name}]\n"
-                    f"Excel State [bold]'{swap.excel_state}'[/bold] matches Target State "
-                    f"[bold]'{swap.suspected_target_state}'[/bold] "
-                    f"({swap.matched_in_suspected_state}/{swap.compared_points} points, "
+                    f"Excel {swap.dimension} [bold]'{swap.excel_label}'[/bold] matches Target "
+                    f"[bold]'{swap.suspected_target_label}'[/bold] "
+                    f"({swap.matched_in_suspected}/{swap.compared_points} points, "
                     f"[bold]{swap.confidence * 100:.1f}%[/bold] confidence)",
                     border_style="red",
                 )
             )
 
-    # Preview top issues or sample verified cells
     all_issues = [(Path(s.file_path).name, iss) for s in report.sheets for iss in s.issues]
     if all_issues:
         iss_table = Table(title=f"Top Discrepancies (showing {min(15, len(all_issues))} of {len(all_issues)})")
@@ -141,6 +147,7 @@ def print_batch_summary(report: BatchValidationReport) -> None:
         iss_table.add_column("Slice (Sector / Age / Gender)")
         iss_table.add_column("Excel", justify="right")
         iss_table.add_column("Target", justify="right")
+        iss_table.add_column("MCP", justify="right")
         iss_table.add_column("Diff", justify="right", style="red")
 
         for fname, iss in all_issues[:15]:
@@ -154,6 +161,7 @@ def print_batch_summary(report: BatchValidationReport) -> None:
                 slice_txt,
                 "-" if iss.excel_value is None else f"{iss.excel_value}",
                 "-" if iss.target_value is None else f"{iss.target_value}",
+                "-" if iss.mcp_value is None else f"{iss.mcp_value}",
                 "-" if iss.diff is None else f"{iss.diff}",
             )
         console.print(iss_table)
@@ -216,7 +224,7 @@ def _autofit_columns(ws) -> None:
 
 
 def write_excel_report(report: BatchValidationReport, output_path: str | Path) -> Path:
-    """Write a styled multi-tab Excel workbook (`Summary`, `Issues`, `State Swaps`, `Sample Verified`)."""
+    """Write a styled multi-tab Excel workbook (`Summary`, `Issues`, `Dimension Swaps`, `Sample Verified`)."""
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -226,7 +234,6 @@ def write_excel_report(report: BatchValidationReport, output_path: str | Path) -
     fail_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
     fail_font = Font(color="9C0006", bold=True)
 
-    # 1. Summary tab
     ws_sum = wb.active
     ws_sum.title = "Summary"
     _style_worksheet(
@@ -245,7 +252,10 @@ def write_excel_report(report: BatchValidationReport, output_path: str | Path) -
             "Exact Matches",
             "Within Tolerance",
             "Mismatches",
+            "Suppressed Err",
             "Missing in Target",
+            "Extra in Target",
+            "Duplicates in Target",
             "Match %",
             "Status",
         ],
@@ -268,19 +278,21 @@ def write_excel_report(report: BatchValidationReport, output_path: str | Path) -
                 s.exact_matches,
                 s.within_tolerance,
                 s.mismatches,
+                s.suppressed_mismatches,
                 s.missing_in_target,
+                s.extra_in_target,
+                s.duplicates_in_target,
                 round(s.match_rate, 2),
                 status_str,
             ]
         )
-        status_cell = ws_sum.cell(ws_sum.max_row, 16)
+        status_cell = ws_sum.cell(ws_sum.max_row, 19)
         status_cell.fill = pass_fill if s.passed else fail_fill
         status_cell.font = pass_font if s.passed else fail_font
         status_cell.alignment = Alignment(horizontal="center")
 
     _autofit_columns(ws_sum)
 
-    # 2. Issues tab
     ws_iss = wb.create_sheet("Issues")
     _style_worksheet(
         ws_iss,
@@ -298,6 +310,7 @@ def write_excel_report(report: BatchValidationReport, output_path: str | Path) -
             "Gender",
             "Excel Value",
             "Target Value",
+            "MCP Value",
             "Abs Diff",
             "Message",
         ],
@@ -320,21 +333,22 @@ def write_excel_report(report: BatchValidationReport, output_path: str | Path) -
                     iss.gender,
                     iss.excel_value,
                     iss.target_value,
+                    iss.mcp_value,
                     iss.diff,
                     iss.message,
                 ]
             )
     _autofit_columns(ws_iss)
 
-    # 3. State Swaps tab
-    ws_swap = wb.create_sheet("State Swaps")
+    ws_swap = wb.create_sheet("Dimension Swaps")
     _style_worksheet(
         ws_swap,
         [
             "File",
             "Sheet",
-            "Excel State",
-            "Suspected Target State",
+            "Dimension",
+            "Excel Label",
+            "Suspected Target Label",
             "Matched Points",
             "Compared Points",
             "Confidence %",
@@ -347,16 +361,16 @@ def write_excel_report(report: BatchValidationReport, output_path: str | Path) -
                 [
                     fname,
                     s.sheet_name,
-                    sw.excel_state,
-                    sw.suspected_target_state,
-                    sw.matched_in_suspected_state,
+                    sw.dimension,
+                    sw.excel_label,
+                    sw.suspected_target_label,
+                    sw.matched_in_suspected,
                     sw.compared_points,
                     round(sw.confidence * 100, 2),
                 ]
             )
     _autofit_columns(ws_swap)
 
-    # 4. Sample Verified tab
     ws_samp = wb.create_sheet("Sample Verified")
     _style_worksheet(
         ws_samp,
@@ -373,6 +387,7 @@ def write_excel_report(report: BatchValidationReport, output_path: str | Path) -
             "Gender",
             "Excel Value",
             "Target Value",
+            "MCP Value",
             "Abs Diff",
             "Note",
         ],
@@ -394,6 +409,7 @@ def write_excel_report(report: BatchValidationReport, output_path: str | Path) -
                     m.gender,
                     m.excel_value,
                     m.target_value,
+                    m.mcp_value,
                     m.diff,
                     m.message,
                 ]
@@ -418,7 +434,7 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
     total_tol = sum(s.within_tolerance for s in report.sheets)
     total_swaps = sum(len(s.swap_suspects) for s in report.sheets)
     match_pct = ((total_exact + total_tol) / total_cells * 100.0) if total_cells else 0.0
-    overall_ok = report.total_mismatches == 0 and report.total_missing == 0 and total_cells > 0
+    overall_ok = all(s.passed for s in report.sheets) and total_cells > 0
 
     def sheet_row_html(s: SheetValidationReport) -> str:
         badge_cls = "pass" if s.passed else "fail"
@@ -434,8 +450,10 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
             f"<td class='num'>{s.total_cells_checked}</td>"
             f"<td class='num ok'>{s.exact_matches}</td>"
             f"<td class='num warn'>{s.within_tolerance}</td>"
-            f"<td class='num err'>{s.mismatches}</td>"
+            f"<td class='num err'>{s.mismatches + s.suppressed_mismatches}</td>"
             f"<td class='num err'>{s.missing_in_target}</td>"
+            f"<td class='num err'>{s.extra_in_target}</td>"
+            f"<td class='num err'>{s.duplicates_in_target}</td>"
             f"<td class='num'><strong>{s.match_rate:.1f}%</strong></td>"
             f"<td><span class='badge {badge_cls}'>{status_txt}</span></td>"
             "</tr>"
@@ -449,13 +467,13 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
         for sw in s.swap_suspects:
             swap_cards.append(
                 "<div class='swap-card'>"
-                f"<strong>State-Code Shuffle Suspected:</strong> {_esc(fname)} [{_esc(s.sheet_name)}] — "
-                f"Excel <code>{_esc(sw.excel_state)}</code> matches Target <code>{_esc(sw.suspected_target_state)}</code> "
-                f"({sw.matched_in_suspected_state}/{sw.compared_points} points, <strong>{sw.confidence * 100:.1f}%</strong>)"
+                f"<strong>{_esc(sw.dimension.upper())}-Code Shuffle Suspected:</strong> {_esc(fname)} [{_esc(s.sheet_name)}] — "
+                f"Excel <code>{_esc(sw.excel_label)}</code> matches Target <code>{_esc(sw.suspected_target_label)}</code> "
+                f"({sw.matched_in_suspected}/{sw.compared_points} points, <strong>{sw.confidence * 100:.1f}%</strong>)"
                 "</div>"
             )
     swaps_section = (
-        "<section class='section'><h2>State-Swap Alerts</h2>" + "\n".join(swap_cards) + "</section>"
+        "<section class='section'><h2>Dimension-Swap Alerts</h2>" + "\n".join(swap_cards) + "</section>"
         if swap_cards
         else ""
     )
@@ -475,6 +493,7 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
                 f"<td>{_esc(slice_txt)}</td>"
                 f"<td class='num'>{_esc(iss.excel_value)}</td>"
                 f"<td class='num'>{_esc(iss.target_value)}</td>"
+                f"<td class='num'>{_esc(iss.mcp_value)}</td>"
                 f"<td class='num err'>{_esc(iss.diff)}</td>"
                 f"<td>{_esc(iss.message)}</td>"
                 "</tr>"
@@ -485,12 +504,12 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
         + str(len(issue_rows))
         + ")</h2><div class='table-wrap'><table><thead><tr>"
         "<th>File</th><th>Cell</th><th>Type</th><th>State</th><th>Period</th>"
-        "<th>Slice</th><th>Excel</th><th>Target</th><th>Diff</th><th>Message</th>"
+        "<th>Slice</th><th>Excel</th><th>Target</th><th>MCP</th><th>Diff</th><th>Message</th>"
         "</tr></thead><tbody>"
         + "\n".join(issue_rows)
         + "</tbody></table></div></section>"
         if issue_rows
-        else "<section class='section'><div class='ok-banner'>Zero mismatches and zero missing cells found across all checked workbooks.</div></section>"
+        else "<section class='section'><div class='ok-banner'>Zero mismatches, zero duplicates, zero extra rows, and zero missing cells found across all checked workbooks.</div></section>"
     )
 
     sample_rows = []
@@ -530,7 +549,7 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
   :root {{ --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f1f5f9; --muted:#94a3b8; --ok:#22c55e; --err:#ef4444; --warn:#eab308; --accent:#38bdf8; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:24px; }}
-  .container {{ max-width:1360px; margin:0 auto; }}
+  .container {{ max-width:1400px; margin:0 auto; }}
   header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:16px; margin-bottom:20px; }}
   h1 {{ margin:0; font-size:1.5rem; }}
   h2 {{ font-size:1.1rem; margin:0 0 12px; color:var(--accent); }}
@@ -538,10 +557,10 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
   .pill {{ padding:8px 14px; border-radius:999px; font-weight:700; font-size:0.85rem; }}
   .pill.pass {{ background:rgba(34,197,94,.16); color:var(--ok); border:1px solid rgba(34,197,94,.4); }}
   .pill.fail {{ background:rgba(239,68,68,.16); color:var(--err); border:1px solid rgba(239,68,68,.4); }}
-  .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:12px; margin-bottom:24px; }}
+  .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:12px; margin-bottom:24px; }}
   .kpi {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px 16px; }}
-  .kpi .label {{ color:var(--muted); font-size:0.78rem; text-transform:uppercase; letter-spacing:.04em; }}
-  .kpi .val {{ font-size:1.55rem; font-weight:700; margin-top:6px; }}
+  .kpi .label {{ color:var(--muted); font-size:0.76rem; text-transform:uppercase; letter-spacing:.04em; }}
+  .kpi .val {{ font-size:1.45rem; font-weight:700; margin-top:6px; }}
   .ok {{ color:var(--ok); }} .err {{ color:var(--err); }} .warn {{ color:var(--warn); }}
   .section {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; margin-bottom:20px; }}
   .toolbar {{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:12px; }}
@@ -549,17 +568,17 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
   button.flt {{ background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:7px 12px; cursor:pointer; }}
   button.flt.active {{ border-color:var(--accent); color:var(--accent); }}
   .table-wrap {{ overflow-x:auto; }}
-  table {{ width:100%; border-collapse:collapse; font-size:0.88rem; }}
-  th, td {{ text-align:left; padding:10px 10px; border-bottom:1px solid var(--border); vertical-align:top; }}
-  th {{ color:var(--muted); font-weight:600; font-size:0.78rem; text-transform:uppercase; }}
+  table {{ width:100%; border-collapse:collapse; font-size:0.86rem; }}
+  th, td {{ text-align:left; padding:9px 8px; border-bottom:1px solid var(--border); vertical-align:top; }}
+  th {{ color:var(--muted); font-weight:600; font-size:0.75rem; text-transform:uppercase; }}
   td.num, th.num {{ text-align:right; font-variant-numeric:tabular-nums; }}
-  .sub {{ color:var(--muted); font-size:0.76rem; margin-top:2px; }}
-  .badge {{ display:inline-block; padding:2px 9px; border-radius:999px; font-size:0.75rem; font-weight:700; }}
+  .sub {{ color:var(--muted); font-size:0.74rem; margin-top:2px; }}
+  .badge {{ display:inline-block; padding:2px 9px; border-radius:999px; font-size:0.73rem; font-weight:700; }}
   .badge.pass {{ background:rgba(34,197,94,.16); color:var(--ok); }}
   .badge.fail {{ background:rgba(239,68,68,.16); color:var(--err); }}
   .swap-card {{ background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.4); padding:12px; border-radius:8px; margin-bottom:8px; }}
   .ok-banner {{ background:rgba(34,197,94,.12); border:1px solid rgba(34,197,94,.35); color:#bbf7d0; padding:12px 14px; border-radius:8px; }}
-  code {{ background:#0f172a; padding:2px 6px; border-radius:4px; font-size:0.82rem; }}
+  code {{ background:#0f172a; padding:2px 6px; border-radius:4px; font-size:0.8rem; }}
 </style>
 </head>
 <body>
@@ -578,9 +597,11 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
     <div class="kpi"><div class="label">Exact Matches</div><div class="val ok">{total_exact}</div></div>
     <div class="kpi"><div class="label">Within Tolerance</div><div class="val warn">{total_tol}</div></div>
     <div class="kpi"><div class="label">Mismatches</div><div class="val {'err' if report.total_mismatches else 'ok'}">{report.total_mismatches}</div></div>
-    <div class="kpi"><div class="label">Missing in Target</div><div class="val {'err' if report.total_missing else 'ok'}">{report.total_missing}</div></div>
+    <div class="kpi"><div class="label">Missing</div><div class="val {'err' if report.total_missing else 'ok'}">{report.total_missing}</div></div>
+    <div class="kpi"><div class="label">Extra in Target</div><div class="val {'err' if report.total_extra else 'ok'}">{report.total_extra}</div></div>
+    <div class="kpi"><div class="label">Duplicates</div><div class="val {'err' if report.total_duplicates else 'ok'}">{report.total_duplicates}</div></div>
     <div class="kpi"><div class="label">Match Rate</div><div class="val">{match_pct:.2f}%</div></div>
-    <div class="kpi"><div class="label">State Swaps</div><div class="val {'err' if total_swaps else 'ok'}">{total_swaps}</div></div>
+    <div class="kpi"><div class="label">Swap Alerts</div><div class="val {'err' if total_swaps else 'ok'}">{total_swaps}</div></div>
   </div>
 
   {swaps_section}
@@ -599,8 +620,8 @@ def write_html_report(report: BatchValidationReport, output_path: str | Path) ->
           <tr>
             <th>File &amp; Statement</th><th>Sheet</th><th>Indicator</th><th>Frequency</th>
             <th>States</th><th>Years</th><th class="num">Checked</th><th class="num">Exact</th>
-            <th class="num">Tol.</th><th class="num">Mismatch</th><th class="num">Missing</th>
-            <th class="num">Match %</th><th>Status</th>
+            <th class="num">Tol.</th><th class="num">Mis.</th><th class="num">Miss.</th>
+            <th class="num">Extra</th><th class="num">Dup.</th><th class="num">Match %</th><th>Status</th>
           </tr>
         </thead>
         <tbody>{sheet_rows_html}</tbody>
